@@ -7,6 +7,9 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>Rei dos Canais</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="../icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../icon-192.png">
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
   html, body { height: 100%; }
@@ -66,6 +69,12 @@
   .msg { padding: 20px; color: #888; }
   .msg.err { color: #ff4d5a; }
 
+  .fav-btn { background:none; border:0; color:#666; font-size:20px; cursor:pointer; padding:6px; flex-shrink:0; }
+  .fav-btn.on { color:#ffb020; }
+  #notice { display:none; background:#2a2113; color:#ffcf7a; padding:8px 14px; font-size:13px; flex-shrink:0; }
+  #srvNotice { color:#ffcf7a; font-size:12px; margin-top:6px; }
+  #srvNotice:empty { display:none; }
+  .retry-btn { background:#ff4d5a; color:#fff; border:0; padding:10px 18px; border-radius:8px; cursor:pointer; margin-top:12px; font-size:14px; }
   /* Navegação inferior */
   nav { display: flex; background: #16161d; border-top: 1px solid #2a2a35; padding-bottom: env(safe-area-inset-bottom); flex-shrink: 0; }
   .tab-btn {
@@ -104,9 +113,11 @@
     </div>
     <button class="ctl" id="btnFull" title="Tela cheia">⛶</button>
   </div>
+  <div id="srvNotice"></div>
   <div id="servers"></div>
 </div>
 
+<div id="notice"></div>
 <div id="listWrap">
   <input type="search" id="searchBox" placeholder="Buscar canal, número ou jogo…" enterkeyhint="search" autocomplete="off">
   <div id="listArea"><div class="msg">Carregando…</div></div>
@@ -114,62 +125,79 @@
 
 <nav>
   <button class="tab-btn active" data-tab="channels"><span>📺</span>Canais</button>
+  <button class="tab-btn" data-tab="favorites"><span>★</span>Favoritos</button>
+  <button class="tab-btn" data-tab="recents"><span>↺</span>Recentes</button>
   <button class="tab-btn" data-tab="sports"><span>⚽</span>Ao vivo</button>
 </nav>
 
+<script src="../comum.js"></script>
 <script>
-const API = 'https://api.reidoscanais.love';
-
-/* Numeração fixa opcional (nome sem acento/espaço, minúsculo → número). */
+const esc = Rei.esc;
 const NUMEROS_FIXOS = { 'sportv': 39 };
 
 let currentTab = 'channels';
-let channelsData = [];   // ordenados por número
+let channelsData = [];
 let sportsData = [];
-let current = null;      // item tocando (canal ou evento)
+let current = null;
 let currentEmbeds = [], serverIdx = 0, paused = false;
+let player = null;
 
 const $ = id => document.getElementById(id);
 const listArea = $('listArea'), searchBox = $('searchBox'), playerBox = $('playerBox');
-const norm = s => (s || '').toString().normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
-const esc = s => (s ?? '').toString().replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
-/* ---------- Dados ---------- */
-function assignNumbers(raw) {
-  const sorted = [...raw].sort((a, b) =>
-    (a.category || 'Outros').localeCompare(b.category || 'Outros') || (a.name || '').localeCompare(b.name || ''));
-  const used = new Set();
-  sorted.forEach(ch => {
-    const apiNum = parseInt(ch.number ?? ch.channel_number, 10);
-    const n = NUMEROS_FIXOS[norm(ch.name)] ?? (apiNum > 0 ? apiNum : null);
-    if (n && !used.has(n)) { ch.num = n; used.add(n); }
-  });
-  let next = 1;
-  sorted.forEach(ch => { if (!ch.num) { while (used.has(next)) next++; ch.num = next; used.add(next); } });
-  return sorted.sort((a, b) => a.num - b.num);
+/* ---------- Dados (cache de canais + ao vivo sempre fresco) ---------- */
+function showNotice(msg) {
+  const n = $('notice');
+  n.textContent = msg; n.style.display = msg ? 'block' : 'none';
 }
-
-async function loadChannels() {
-  try {
-    const json = await (await fetch(`${API}/channels`)).json();
-    channelsData = assignNumbers(json.data || []);
-    if (currentTab === 'channels' && !searchBox.value.trim()) renderChannels(channelsData);
-  } catch (e) {
-    listArea.innerHTML = `<div class="msg err">Erro ao carregar canais: ${esc(e.message)}</div>`;
-  }
+function showListError(err, retryFn) {
+  listArea.innerHTML = '';
+  const box = document.createElement('div');
+  box.className = 'msg err';
+  box.innerHTML = esc(err && err.message ? err.message : 'Erro ao carregar.') + '<br>';
+  const b = document.createElement('button');
+  b.className = 'retry-btn'; b.textContent = 'Tentar novamente';
+  b.addEventListener('click', retryFn);
+  box.appendChild(b);
+  listArea.appendChild(box);
 }
-
-async function loadSports() {
-  try {
-    const json = await (await fetch(`${API}/sports?status=live`)).json();
-    sportsData = json.data || [];
-    if (currentTab === 'sports' && !searchBox.value.trim()) renderSports(sportsData);
-  } catch (e) {
-    if (currentTab === 'sports') listArea.innerHTML = `<div class="msg err">Erro ao carregar eventos: ${esc(e.message)}</div>`;
-  }
+function loadChannels() {
+  Rei.loadChannels({
+    onData(channels, info) {
+      channelsData = channels;
+      if (current && current.num) current = channelsData.find(c => Rei.channelKey(c) === Rei.channelKey(current)) || current;
+      if (!info.fromCache) showNotice('');
+      if (!searchBox.value.trim()) renderCurrent();
+      updateZap();
+    },
+    onStale(err, savedAt) {
+      const quando = savedAt ? new Date(savedAt).toLocaleString('pt-BR') : '';
+      showNotice('Lista salva' + (quando ? ' de ' + quando : '') + ' — pode estar desatualizada (' + err.message + ')');
+    }
+  }, NUMEROS_FIXOS).catch(err => showListError(err, loadChannels));
+}
+function loadSports() {
+  Rei.loadSports().then(data => {
+    sportsData = data;
+    if (currentTab === 'sports' && !searchBox.value.trim()) renderCurrent();
+  }).catch(err => { if (currentTab === 'sports') showListError(err, loadSports); });
 }
 
 /* ---------- Renderização ---------- */
+function favButton(ch) {
+  const b = document.createElement('button');
+  const on = Rei.isFavorite(ch);
+  b.className = 'fav-btn' + (on ? ' on' : '');
+  b.textContent = on ? '★' : '☆';
+  b.title = on ? 'Remover dos favoritos' : 'Favoritar';
+  b.addEventListener('click', e => {
+    e.stopPropagation();
+    Rei.toggleFavorite(ch);
+    if (currentTab === 'favorites' && !searchBox.value.trim()) renderCurrent();
+    else { const now = Rei.isFavorite(ch); b.className = 'fav-btn' + (now ? ' on' : ''); b.textContent = now ? '★' : '☆'; }
+  });
+  return b;
+}
 function channelEl(ch) {
   const el = document.createElement('div');
   el.className = 'item' + (current === ch ? ' active' : '');
@@ -178,20 +206,19 @@ function channelEl(ch) {
   el.innerHTML = `<div class="num">${ch.num}</div>
     <img src="${esc(ch.logo_url || '')}" loading="lazy" onerror="this.style.visibility='hidden'">
     <div class="info"><div class="name">${esc(ch.name)}</div><div class="sub">${esc(prog)}</div></div>`;
+  el.appendChild(favButton(ch));
   el.addEventListener('click', () => selectChannel(ch));
   return el;
 }
-
 function eventEl(ev) {
   const el = document.createElement('div');
   el.className = 'item' + (current === ev ? ' active' : '');
   const tag = ev.status === 'live' ? '<span class="live-badge">Live</span>' : '';
-  el.innerHTML = `<img src="${esc(ev.poster || ev.teams?.home?.logo || '')}" loading="lazy" onerror="this.style.visibility='hidden'">
+  el.innerHTML = `<img src="${esc(ev.poster || (ev.teams && ev.teams.home && ev.teams.home.logo) || '')}" loading="lazy" onerror="this.style.visibility='hidden'">
     <div class="info"><div class="name">${esc(ev.title)}${tag}</div><div class="sub">${esc(ev.competition || '')}</div></div>`;
   el.addEventListener('click', () => selectEvent(ev));
   return el;
 }
-
 function renderChannels(list) {
   listArea.innerHTML = '';
   if (!list.length) { listArea.innerHTML = '<div class="msg">Nenhum canal encontrado.</div>'; return; }
@@ -204,22 +231,33 @@ function renderChannels(list) {
     groups[cat].forEach(ch => listArea.appendChild(channelEl(ch)));
   });
 }
-
+function renderChannelList(list, emptyMsg) {
+  listArea.innerHTML = '';
+  if (!list.length) { listArea.innerHTML = '<div class="msg">' + esc(emptyMsg) + '</div>'; return; }
+  list.forEach(ch => listArea.appendChild(channelEl(ch)));
+}
 function renderSports(list) {
   listArea.innerHTML = '';
   if (!list.length) { listArea.innerHTML = '<div class="msg">Nenhum evento ao vivo agora.</div>'; return; }
   list.forEach(ev => listArea.appendChild(eventEl(ev)));
 }
-
+function renderCurrent() {
+  if (currentTab === 'channels') renderChannels(channelsData);
+  else if (currentTab === 'favorites') renderChannelList(Rei.favoriteChannels(channelsData), 'Nenhum favorito ainda. Toque na ☆ de um canal para favoritar.');
+  else if (currentTab === 'recents') renderChannelList(Rei.recentChannels(channelsData), 'Nenhum canal assistido ainda.');
+  else renderSports(sportsData);
+  refreshActive();
+}
 function refreshActive() {
   listArea.querySelectorAll('.item').forEach(i => i.classList.remove('active'));
   const el = [...listArea.querySelectorAll('.item')].find(i => current && current.num && i.dataset.num == current.num);
   if (el) el.classList.add('active');
 }
 
-/* ---------- Player ---------- */
+/* ---------- Player (troca automática de servidor) ---------- */
 function selectChannel(ch) {
   current = ch;
+  Rei.addRecent(ch);
   $('npTitle').textContent = `${ch.num} · ${ch.name}`;
   const c = ch.epg && ch.epg.current;
   $('npMeta').textContent = c ? `${c.title}${c.formatted_time ? ' — ' + c.formatted_time : ''}` : (ch.description || '');
@@ -227,69 +265,74 @@ function selectChannel(ch) {
   refreshActive();
   updateZap();
 }
-
 function selectEvent(ev) {
   current = ev;
-  const home = ev.teams?.home?.name || '', away = ev.teams?.away?.name || '';
+  const home = (ev.teams && ev.teams.home && ev.teams.home.name) || '';
+  const away = (ev.teams && ev.teams.away && ev.teams.away.name) || '';
   $('npTitle').textContent = ev.title || `${home} x ${away}`;
   $('npMeta').textContent = `${ev.competition || ''}${ev.start_time ? ' — ' + ev.start_time : ''}`;
   loadEmbeds(ev.embeds || []);
   listArea.querySelectorAll('.item').forEach(i => i.classList.remove('active'));
   updateZap();
 }
-
 function loadEmbeds(embeds) {
   currentEmbeds = embeds || [];
   serverIdx = 0;
+  $('srvNotice').textContent = '';
+  if (player) player.stop();
   const box = $('servers');
   box.innerHTML = '';
   currentEmbeds.forEach((embed, idx) => {
     const b = document.createElement('button');
-    b.className = 'server-btn' + (idx === 0 ? ' active' : '');
+    b.className = 'server-btn';
     b.textContent = `${embed.provider || 'Servidor'} (${embed.quality || 'SD'})`;
-    b.addEventListener('click', () => {
-      serverIdx = idx;
-      box.querySelectorAll('.server-btn').forEach(x => x.classList.remove('active'));
-      b.classList.add('active');
-      playEmbed();
-    });
+    b.addEventListener('click', () => { $('srvNotice').textContent = ''; setPaused(false); player.play(idx); });
     box.appendChild(b);
   });
-  playEmbed();
+  if (!currentEmbeds.length) {
+    setPaused(false);
+    $('btnPause').disabled = true;
+    playerBox.innerHTML = '<div id="placeholder">Nenhum servidor disponível para este item.</div>';
+    return;
+  }
+  player = Rei.createPlayer({
+    container: playerBox,
+    embeds: currentEmbeds,
+    onServerChange(idx) {
+      serverIdx = idx;
+      box.querySelectorAll('.server-btn').forEach((x, i) => x.classList.toggle('active', i === idx));
+    },
+    onNotice(msg) { $('srvNotice').textContent = msg; },
+    onAllFail(retry) {
+      playerBox.innerHTML = '<div id="placeholder">Nenhum servidor respondeu.<br></div>';
+      const b = document.createElement('button');
+      b.className = 'retry-btn'; b.textContent = 'Tentar novamente';
+      b.addEventListener('click', () => { $('srvNotice').textContent = ''; retry(); });
+      playerBox.querySelector('#placeholder').appendChild(b);
+    }
+  });
+  setPaused(false);
+  $('btnPause').disabled = false;
+  player.play(0);
 }
-
 function setPaused(v) {
   paused = v;
   $('btnPause').textContent = v ? '▶' : '⏸';
 }
-
-function playEmbed() {
-  setPaused(false);
-  const e = currentEmbeds[serverIdx];
-  $('btnPause').disabled = !e;
-  if (!e) {
-    playerBox.innerHTML = '<div id="placeholder">Nenhum servidor disponível para este item.</div>';
-    return;
-  }
-  playerBox.innerHTML = `<iframe src="${esc(e.embed_url)}" allowfullscreen
-    allow="autoplay; encrypted-media; picture-in-picture; fullscreen"></iframe>`;
-}
-
-/* O player é de outro site e não dá para controlá-lo por dentro:
-   pausar descarrega o vídeo; reproduzir recarrega e volta ao vivo. */
+/* O player é de outro site: pausar descarrega; reproduzir recarrega ao vivo. */
 $('btnPause').addEventListener('click', () => {
-  if (!currentEmbeds.length) return;
-  if (paused) { playEmbed(); return; }
+  if (!currentEmbeds.length || !player) return;
+  if (paused) { setPaused(false); player.play(serverIdx); return; }
+  player.stop();
   playerBox.innerHTML = '<div id="placeholder">⏸ Pausado. Toque em ▶ para voltar ao vivo.</div>';
   setPaused(true);
 });
 
-/* Canal anterior / próximo (só para canais) */
+/* Canal anterior / próximo */
 function zap(step) {
   const i = channelsData.indexOf(current);
   if (i < 0 || !channelsData.length) return;
-  const ch = channelsData[(i + step + channelsData.length) % channelsData.length];
-  selectChannel(ch);
+  selectChannel(channelsData[(i + step + channelsData.length) % channelsData.length]);
   const el = listArea.querySelector('.item.active');
   if (el) el.scrollIntoView({ block: 'nearest' });
 }
@@ -299,8 +342,6 @@ function updateZap() {
 }
 $('btnPrev').addEventListener('click', () => zap(-1));
 $('btnNext').addEventListener('click', () => zap(1));
-
-/* Tela cheia (no iPhone só funciona o modo deitado, que já é automático) */
 $('btnFull').addEventListener('click', () => {
   if (document.fullscreenElement) document.exitFullscreen();
   else if (playerBox.requestFullscreen) playerBox.requestFullscreen().catch(() => {});
@@ -308,8 +349,7 @@ $('btnFull').addEventListener('click', () => {
 });
 function toast(m) { $('npMeta').textContent = m; }
 
-/* Celular deitado: toque no vídeo não funciona como menu, então um toque
-   na borda superior (faixa transparente) mostra/esconde os controles. */
+/* Celular deitado: toque na borda superior mostra/esconde os controles. */
 const edge = document.createElement('div');
 edge.style.cssText = 'position:fixed;top:0;left:0;right:0;height:36px;z-index:30;display:none';
 document.body.appendChild(edge);
@@ -324,44 +364,37 @@ document.querySelectorAll('.tab-btn').forEach(btn => btn.addEventListener('click
   btn.classList.add('active');
   currentTab = btn.dataset.tab;
   searchBox.value = '';
-  if (currentTab === 'channels') renderChannels(channelsData); else renderSports(sportsData);
-  refreshActive();
+  renderCurrent();
 }));
 
-/* ---------- Busca (número = local; texto = API /search) ---------- */
-let searchTimeout;
+/* ---------- Busca sem acento (número = local; texto = local + API) ---------- */
+let searchTimeout, searchSeq = 0;
 searchBox.addEventListener('input', () => {
   clearTimeout(searchTimeout);
   const term = searchBox.value.trim();
-  if (!term) {
-    if (currentTab === 'channels') renderChannels(channelsData); else renderSports(sportsData);
-    refreshActive(); return;
-  }
+  if (!term) { renderCurrent(); return; }
   if (/^\d+$/.test(term)) {
     renderChannels(channelsData.filter(c => String(c.num).startsWith(term)));
+    refreshActive();
     return;
   }
   searchTimeout = setTimeout(async () => {
-    try {
-      const data = (await (await fetch(`${API}/search?q=${encodeURIComponent(term)}`)).json()).data || {};
-      const chans = data.channels || [], evs = data.events || [];
-      listArea.innerHTML = '';
-      if (!chans.length && !evs.length) { listArea.innerHTML = '<div class="msg">Nenhum resultado encontrado.</div>'; return; }
-      const h = document.createElement('div');
-      h.className = 'category'; h.textContent = `Resultados (${chans.length + evs.length})`;
-      listArea.appendChild(h);
-      chans.forEach(c => {
-        const full = channelsData.find(x => x.id != null && x.id === c.id) || channelsData.find(x => x.name === c.name) || c;
-        listArea.appendChild(channelEl(full));
-      });
-      evs.forEach(e => listArea.appendChild(eventEl(e)));
-    } catch (e) {
-      listArea.innerHTML = `<div class="msg err">Erro na busca: ${esc(e.message)}</div>`;
-    }
-  }, 350);
+    const seq = ++searchSeq;
+    const { channels, events } = await Rei.searchAll(term, channelsData, sportsData);
+    if (seq !== searchSeq || searchBox.value.trim() !== term) return;
+    listArea.innerHTML = '';
+    if (!channels.length && !events.length) { listArea.innerHTML = '<div class="msg">Nenhum resultado encontrado.</div>'; return; }
+    const h = document.createElement('div');
+    h.className = 'category'; h.textContent = `Resultados (${channels.length + events.length})`;
+    listArea.appendChild(h);
+    channels.forEach(c => listArea.appendChild(channelEl(c)));
+    events.forEach(e => listArea.appendChild(eventEl(e)));
+    refreshActive();
+  }, 250);
 });
 
 /* ---------- Início ---------- */
+Rei.registerPWA('../');
 loadChannels();
 loadSports();
 setInterval(loadSports, 5 * 60 * 1000);
