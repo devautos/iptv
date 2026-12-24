@@ -4,6 +4,10 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Rei dos Canais - Modo TV</title>
+<meta name="theme-color" content="#0d0d12">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="../icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../icon-192.png">
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { height: 100%; }
@@ -107,6 +111,11 @@
     pointer-events: none; font-size: 22px; color: #aaa; text-align: center; line-height: 1.8;
   }
   #pausedMark b { display: block; font-size: 72px; color: #fff; }
+  .fav-btn { background:none; border:0; color:#666; font-size:18px; cursor:pointer; padding:4px; flex-shrink:0; }
+  .fav-btn.on { color:#ffb020; }
+  #apiError { position:fixed; inset:0; z-index:50; display:none; place-items:center; align-content:center; gap:16px;
+    background:rgba(0,0,0,.88); color:#ff8a94; font-size:20px; text-align:center; padding:24px; }
+  #apiError button { background:#ff4d5a; color:#fff; border:0; padding:14px 28px; border-radius:10px; cursor:pointer; font-size:17px; }
   ::-webkit-scrollbar { width: 6px; }
   ::-webkit-scrollbar-thumb { background: #333; border-radius: 3px; }
 </style>
@@ -132,103 +141,108 @@
     <div id="osdProg"></div>
     <div id="osdSrv"></div>
   </div>
-  <div id="osdHelp">↑ ↓ trocar canal · 0-9 número<br>← → servidor · Enter guia<br>V anterior · Espaço pausar · F tela cheia</div>
+  <div id="osdHelp">↑ ↓ trocar canal · 0-9 número<br>← → servidor · Enter guia<br>V anterior · B favoritar · Espaço pausar · F tela cheia</div>
 </div>
 
 <aside id="guide">
   <div id="guideTop">
     <input type="text" id="searchBox" placeholder="Buscar canal ou jogo…">
     <button class="tab-btn active" data-tab="channels">Canais</button>
+    <button class="tab-btn" data-tab="favorites">★ Favoritos</button>
+    <button class="tab-btn" data-tab="recents">Recentes</button>
     <button class="tab-btn" data-tab="sports">Esportes ao vivo</button>
   </div>
   <div id="list"></div>
-  <div id="guideHint">↑ ↓ navegar · Enter assistir · Esc fechar</div>
+  <div id="guideHint">↑ ↓ navegar · Enter assistir · B favoritar · Esc fechar</div>
 </aside>
 
 <div id="toast"></div>
+<div id="apiError"></div>
 
+<script src="../comum.js"></script>
 <script>
-const API = 'https://api.reidoscanais.love';
+const esc = Rei.esc;
+const store = Rei.store;
 
-/* Numeração fixa. A chave é o nome do canal sem acentos, espaços e símbolos,
-   em minúsculas. Canais que não estiverem aqui (e não trouxerem número da API)
-   recebem o próximo número livre, em ordem alfabética por categoria. */
 const NUMEROS_FIXOS = {
   'sportv': 39,
   // 'globo': 4,
   // 'sportv2': 40,
 };
 
-const OSD_MS = 4500;     // tempo da faixa de informações na tela
-const DIGIT_MS = 1800;   // espera após o último dígito antes de trocar
+const OSD_MS = 4500;
+const DIGIT_MS = 1800;
 
-let channels = [];       // lista ordenada por número
+let channels = [];
 let sportsData = [];
-let current = -1;        // índice em channels
-let previous = -1;       // canal anterior (tecla V)
+let sportsError = null;
+let current = -1;
+let previous = -1;
 let serverIdx = 0;
 let currentEmbeds = [];
 let currentTab = 'channels';
 let digits = '', digitTimer, osdTimer, idleTimer, toastTimer;
-let guideItems = [];     // itens exibidos no guia
+let guideItems = [];
 let guideSel = 0;
+let player = null;
+let tunedOnce = false;
+let paused = false;
+let currentOSD = null;
 
 const $ = id => document.getElementById(id);
 const screenEl = $('screen'), shield = $('shield'), guide = $('guide');
 const list = $('list'), searchBox = $('searchBox');
 
-const norm = s => (s || '').toString().normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
-const esc = s => (s ?? '').toString().replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const store = {
-  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
-  set(k, v) { try { localStorage.setItem(k, v); } catch {} }
-};
-
-/* ---------- Carregamento ---------- */
-async function loadChannels() {
-  try {
-    const res = await fetch(`${API}/channels`);
-    const json = await res.json();
-    channels = assignNumbers(json.data || []);
-    if (!channels.length) { $('empty').textContent = 'Nenhum canal encontrado.'; return; }
-    const last = parseInt(store.get('lastChannel'), 10);
-    const idx = channels.findIndex(c => c.num === last);
-    tune(idx >= 0 ? idx : 0);
-    if (guide.classList.contains('open')) renderGuide();
-  } catch (e) {
-    $('empty').textContent = 'Erro ao carregar canais: ' + e.message;
-  }
+/* ---------- Carregamento (cache + atualização em segundo plano) ---------- */
+function showApiError(err, retryFn) {
+  const box = $('apiError');
+  box.innerHTML = '';
+  const p = document.createElement('div');
+  p.textContent = (err && err.message ? err.message : 'Erro ao carregar canais.');
+  const b = document.createElement('button');
+  b.textContent = 'Tentar novamente';
+  b.addEventListener('click', () => { box.style.display = 'none'; retryFn(); });
+  box.appendChild(p); box.appendChild(b);
+  box.style.display = 'grid';
 }
-
-async function loadSports() {
-  try {
-    const res = await fetch(`${API}/sports?status=live`);
-    sportsData = (await res.json()).data || [];
+function loadChannels() {
+  Rei.loadChannels({
+    onData(data, info) {
+      const currentNum = current >= 0 && channels[current] ? channels[current].num : null;
+      channels = data;
+      if (!channels.length) { $('empty').textContent = 'Nenhum canal encontrado.'; return; }
+      if (!tunedOnce) {
+        tunedOnce = true;
+        const last = parseInt(store.get('lastChannel'), 10);
+        const idx = channels.findIndex(c => c.num === last);
+        tune(idx >= 0 ? idx : 0);
+      } else if (currentNum != null) {
+        const idx = channels.findIndex(c => c.num === currentNum);
+        if (idx >= 0) current = idx; // mantém o canal tocando, só atualiza o índice
+      }
+      if (guide.classList.contains('open')) renderGuide();
+    },
+    onStale(err, savedAt) {
+      const quando = savedAt ? new Date(savedAt).toLocaleString('pt-BR') : '';
+      toast('Lista salva' + (quando ? ' de ' + quando : '') + ' — pode estar desatualizada');
+    }
+  }, NUMEROS_FIXOS).catch(err => {
+    $('empty').textContent = '';
+    showApiError(err, loadChannels);
+  });
+}
+function loadSports() {
+  Rei.loadSports().then(data => {
+    sportsData = data; sportsError = null;
     if (guide.classList.contains('open') && currentTab === 'sports') renderGuide();
-  } catch (e) { /* o guia mostra a lista vazia */ }
+  }).catch(err => {
+    sportsError = err;
+    if (guide.classList.contains('open') && currentTab === 'sports') renderGuide();
+  });
 }
 
-function assignNumbers(raw) {
-  const sorted = [...raw].sort((a, b) =>
-    (a.category || 'Outros').localeCompare(b.category || 'Outros') || (a.name || '').localeCompare(b.name || ''));
-  const used = new Set();
-  sorted.forEach(ch => {
-    const apiNum = parseInt(ch.number ?? ch.channel_number, 10);
-    const fixed = NUMEROS_FIXOS[norm(ch.name)];
-    const n = fixed ?? (apiNum > 0 ? apiNum : null);
-    if (n && !used.has(n)) { ch.num = n; used.add(n); }
-  });
-  let next = 1;
-  sorted.forEach(ch => {
-    if (ch.num) return;
-    while (used.has(next)) next++;
-    ch.num = next; used.add(next);
-  });
-  return sorted.sort((a, b) => a.num - b.num);
-}
-
-/* ---------- Player ---------- */
-function tune(idx, opts = {}) {
+/* ---------- Player (troca automática de servidor) ---------- */
+function tune(idx) {
   if (idx < 0 || idx >= channels.length) return;
   if (idx !== current) previous = current;
   current = idx;
@@ -236,72 +250,87 @@ function tune(idx, opts = {}) {
   const ch = channels[idx];
   currentEmbeds = ch.embeds || [];
   store.set('lastChannel', ch.num);
+  Rei.addRecent(ch);
   $('empty').style.display = 'none';
-  playEmbed();
+  currentOSD = ch;
+  setupPlayer();
   showOSD(ch);
   shield.classList.remove('off');
   if (guide.classList.contains('open')) markGuide();
 }
-
-let paused = false;
 function setPausedUI(v) {
   paused = v;
   $('pauseBtn').textContent = v ? '▶' : '⏸';
   $('ctrl').classList.toggle('playing', !v);
   $('pausedMark').style.display = v ? 'grid' : 'none';
 }
-
-/* Os players ficam em iframes de outros sites, então não dá para controlar o
-   vídeo por dentro. Pausar descarrega o player; reproduzir recarrega e volta ao vivo. */
 function togglePause() {
-  if (!currentEmbeds.length) return;
-  if (paused) { playEmbed(); return; }
+  if (!currentEmbeds.length || !player) return;
+  if (paused) { setPausedUI(false); player.play(serverIdx); window.focus(); return; }
+  player.stop();
   screenEl.innerHTML = '';
   setPausedUI(true);
   window.focus();
 }
-
-function playEmbed() {
+function setupPlayer() {
   setPausedUI(false);
-  const e = currentEmbeds[serverIdx];
-  if (!e) {
+  if (player) player.stop();
+  if (!currentEmbeds.length) {
     screenEl.innerHTML = '';
     $('empty').style.display = 'grid';
     $('empty').textContent = 'Nenhum servidor disponível neste canal.';
     return;
   }
   $('empty').style.display = 'none';
-  screenEl.innerHTML = `<iframe src="${esc(e.embed_url)}" allowfullscreen
-    allow="autoplay; encrypted-media; picture-in-picture; fullscreen"></iframe>`;
+  player = Rei.createPlayer({
+    container: screenEl,
+    embeds: currentEmbeds,
+    onServerChange(idx) {
+      serverIdx = idx;
+      if (currentOSD) showOSD(currentOSD);
+    },
+    onNotice(msg) { toast(msg); },
+    onAllFail(retry) {
+      showApiError(new Error('Nenhum servidor respondeu neste canal.'), retry);
+    }
+  });
+  player.play(serverIdx);
   window.focus();
 }
-
 function zap(step) {
   if (!channels.length) return;
   tune((current + step + channels.length) % channels.length);
 }
-
 function changeServer(step) {
-  if (currentEmbeds.length < 2) return toast('Este canal tem só um servidor');
-  serverIdx = (serverIdx + step + currentEmbeds.length) % currentEmbeds.length;
-  playEmbed();
-  showOSD(channels[current]);
+  if (currentEmbeds.length < 2 || !player) return toast('Este canal tem só um servidor');
+  setPausedUI(false);
+  player.play((serverIdx + step + currentEmbeds.length) % currentEmbeds.length);
 }
-
 function playEvent(ev) {
   currentEmbeds = ev.embeds || [];
   serverIdx = 0;
-  const home = ev.teams?.home?.name || '', away = ev.teams?.away?.name || '';
-  playEmbed();
-  showOSD({ num: '', name: ev.title || `${home} x ${away}`, logo_url: ev.poster || ev.teams?.home?.logo,
-            epg: { current: { title: ev.competition || 'Ao vivo' } } });
+  const home = (ev.teams && ev.teams.home && ev.teams.home.name) || '';
+  const away = (ev.teams && ev.teams.away && ev.teams.away.name) || '';
+  currentOSD = { num: '', name: ev.title || `${home} x ${away}`,
+            logo_url: ev.poster || (ev.teams && ev.teams.home && ev.teams.home.logo),
+            epg: { current: { title: ev.competition || 'Ao vivo' } } };
+  setupPlayer();
+  showOSD(currentOSD);
   shield.classList.remove('off');
+}
+function toggleFavoriteCurrent() {
+  const ch = channels[current];
+  if (!ch) return;
+  const on = Rei.toggleFavorite(ch);
+  toast(on ? '★ ' + ch.name + ' favoritado' : ch.name + ' removido dos favoritos');
+  showOSD(ch);
+  if (guide.classList.contains('open')) renderGuide();
 }
 
 /* ---------- OSD ---------- */
 function showOSD(ch) {
-  $('osdNum').textContent = ch.num !== '' ? String(ch.num).padStart(2, '0') : '';
-  $('osdName').textContent = ch.name || '';
+  $('osdNum').textContent = ch.num !== '' && ch.num != null ? String(ch.num).padStart(2, '0') : '';
+  $('osdName').textContent = (ch.name || '') + (ch.num != null && Rei.isFavorite(ch) ? ' ★' : '');
   const logo = $('osdLogo');
   logo.style.display = ch.logo_url ? '' : 'none';
   logo.src = ch.logo_url || '';
@@ -313,12 +342,11 @@ function showOSD(ch) {
   clearTimeout(osdTimer);
   osdTimer = setTimeout(() => $('osd').classList.remove('show'), OSD_MS);
 }
-
 function toast(msg) {
   const t = $('toast');
   t.textContent = msg; t.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.remove('show'), 2200);
+  toastTimer = setTimeout(() => t.classList.remove('show'), 2600);
 }
 
 /* ---------- Digitar número ---------- */
@@ -328,10 +356,8 @@ function pushDigit(d) {
   const t = $('typed');
   t.textContent = digits; t.classList.add('show');
   clearTimeout(digitTimer);
-  // com 3 dígitos confirma na hora; senão espera mais um pouco
   digitTimer = setTimeout(commitDigits, digits.length >= 3 ? 250 : DIGIT_MS);
 }
-
 function commitDigits() {
   clearTimeout(digitTimer);
   const n = parseInt(digits, 10);
@@ -343,7 +369,7 @@ function commitDigits() {
   tune(idx);
 }
 
-/* ---------- Guia ---------- */
+/* ---------- Guia (canais, favoritos, recentes, ao vivo) ---------- */
 function openGuide() {
   guide.classList.add('open');
   shield.classList.remove('off');
@@ -352,43 +378,67 @@ function openGuide() {
 }
 function closeGuide() { guide.classList.remove('open'); searchBox.blur(); window.focus(); }
 
+function guideChannelEl(ch) {
+  const el = document.createElement('div');
+  el.className = 'item' + (channels[current] === ch ? ' active' : '');
+  const prog = ch.epg && ch.epg.current ? ch.epg.current.title : (ch.category || '');
+  el.innerHTML = `<div class="num">${ch.num}</div>
+    <img src="${esc(ch.logo_url || '')}" onerror="this.style.visibility='hidden'">
+    <div class="info"><div class="name">${esc(ch.name)}</div><div class="sub">${esc(prog)}</div></div>`;
+  const fav = document.createElement('button');
+  const on = Rei.isFavorite(ch);
+  fav.className = 'fav-btn' + (on ? ' on' : '');
+  fav.textContent = on ? '★' : '☆';
+  fav.title = 'Favoritar (B)';
+  fav.addEventListener('click', e => { e.stopPropagation(); Rei.toggleFavorite(ch); renderGuide(); });
+  el.appendChild(fav);
+  const go = () => { tune(channels.indexOf(ch)); closeGuide(); };
+  el.addEventListener('click', go);
+  guideItems.push({ el, go, ch });
+  list.appendChild(el);
+}
 function renderGuide() {
-  const term = norm(searchBox.value);
+  const term = searchBox.value.trim();
   list.innerHTML = ''; guideItems = [];
-  if (currentTab === 'channels') {
-    const shown = channels.filter(c => !term || norm(c.name).includes(term) || String(c.num) === searchBox.value.trim());
-    if (!shown.length) list.innerHTML = '<div class="category">Nenhum canal encontrado.</div>';
-    shown.forEach(ch => {
-      const el = document.createElement('div');
-      el.className = 'item' + (channels[current] === ch ? ' active' : '');
-      const prog = ch.epg && ch.epg.current ? ch.epg.current.title : (ch.category || '');
-      el.innerHTML = `<div class="num">${ch.num}</div>
-        <img src="${esc(ch.logo_url || '')}" onerror="this.style.visibility='hidden'">
-        <div class="info"><div class="name">${esc(ch.name)}</div><div class="sub">${esc(prog)}</div></div>`;
-      const go = () => { tune(channels.indexOf(ch)); closeGuide(); };
-      el.addEventListener('click', go);
-      guideItems.push({ el, go });
-      list.appendChild(el);
-    });
+  if (currentTab === 'sports') {
+    if (sportsError && !sportsData.length) {
+      list.innerHTML = '<div class="category">' + esc(sportsError.message) + '</div>';
+      const b = document.createElement('button');
+      b.className = 'tab-btn'; b.textContent = 'Tentar novamente'; b.style.margin = '12px 16px';
+      b.addEventListener('click', loadSports);
+      list.appendChild(b);
+    } else {
+      const shown = sportsData.filter(e => Rei.matches(e.title, term) || Rei.matches(e.competition, term));
+      if (!shown.length) list.innerHTML = '<div class="category">Nenhum evento ao vivo agora.</div>';
+      shown.forEach(ev => {
+        const el = document.createElement('div');
+        el.className = 'item';
+        el.innerHTML = `<img src="${esc(ev.poster || (ev.teams && ev.teams.home && ev.teams.home.logo) || '')}" onerror="this.style.visibility='hidden'">
+          <div class="info"><div class="name">${esc(ev.title)}<span class="live-badge">Live</span></div>
+          <div class="sub">${esc(ev.competition || '')}</div></div>`;
+        const go = () => { playEvent(ev); closeGuide(); };
+        el.addEventListener('click', go);
+        guideItems.push({ el, go });
+        list.appendChild(el);
+      });
+    }
   } else {
-    const shown = sportsData.filter(e => !term || norm(e.title).includes(term) || norm(e.competition).includes(term));
-    if (!shown.length) list.innerHTML = '<div class="category">Nenhum evento ao vivo agora.</div>';
-    shown.forEach(ev => {
-      const el = document.createElement('div');
-      el.className = 'item';
-      el.innerHTML = `<img src="${esc(ev.poster || ev.teams?.home?.logo || '')}" onerror="this.style.visibility='hidden'">
-        <div class="info"><div class="name">${esc(ev.title)}<span class="live-badge">Live</span></div>
-        <div class="sub">${esc(ev.competition || '')}</div></div>`;
-      const go = () => { playEvent(ev); closeGuide(); };
-      el.addEventListener('click', go);
-      guideItems.push({ el, go });
-      list.appendChild(el);
-    });
+    let base = channels;
+    if (currentTab === 'favorites') base = Rei.favoriteChannels(channels);
+    if (currentTab === 'recents') base = Rei.recentChannels(channels);
+    const shown = base.filter(c =>
+      Rei.matches(c.name, term) || Rei.matches(c.category, term) || String(c.num) === term);
+    if (!shown.length) {
+      list.innerHTML = '<div class="category">' +
+        (currentTab === 'favorites' ? 'Nenhum favorito ainda. Aperte B num canal para favoritar.'
+         : currentTab === 'recents' ? 'Nenhum canal assistido ainda.'
+         : 'Nenhum canal encontrado.') + '</div>';
+    }
+    shown.forEach(guideChannelEl);
   }
   guideSel = Math.max(0, guideItems.findIndex(i => i.el.classList.contains('active')));
   markGuide(false);
 }
-
 function markGuide(scroll = true) {
   guideItems.forEach((it, i) => it.el.classList.toggle('sel', i === guideSel));
   if (scroll && guideItems[guideSel]) guideItems[guideSel].el.scrollIntoView({ block: 'nearest' });
@@ -418,7 +468,6 @@ document.addEventListener('keydown', e => {
     return;
   }
   if (e.ctrlKey || e.metaKey || e.altKey) return;
-
   if (/^[0-9]$/.test(e.key)) { pushDigit(e.key); e.preventDefault(); return; }
 
   if (guideOpen) {
@@ -426,6 +475,11 @@ document.addEventListener('keydown', e => {
       case 'ArrowDown': guideSel = Math.min(guideItems.length - 1, guideSel + 1); markGuide(); break;
       case 'ArrowUp': guideSel = Math.max(0, guideSel - 1); markGuide(); break;
       case 'Enter': if (guideItems[guideSel]) guideItems[guideSel].go(); break;
+      case 'b': case 'B': {
+        const it = guideItems[guideSel];
+        if (it && it.ch) { Rei.toggleFavorite(it.ch); renderGuide(); }
+        break;
+      }
       case 'Escape': case 'g': case 'G': closeGuide(); break;
       case '/': searchBox.focus(); break;
       default: return;
@@ -443,6 +497,7 @@ document.addEventListener('keydown', e => {
       break;
     case 'g': case 'G': openGuide(); break;
     case '/': openGuide(); setTimeout(() => searchBox.focus(), 250); break;
+    case 'b': case 'B': toggleFavoriteCurrent(); break;
     case 'v': case 'V': case 'Backspace':
       if (previous >= 0) tune(previous); else toast('Sem canal anterior');
       break;
@@ -484,6 +539,7 @@ document.addEventListener('mousemove', wakeCursor);
 wakeCursor();
 
 /* ---------- Início ---------- */
+Rei.registerPWA('../');
 loadChannels();
 loadSports();
 setInterval(loadSports, 5 * 60 * 1000);
