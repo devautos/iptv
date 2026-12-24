@@ -4,6 +4,10 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Rei dos Canais - Player</title>
+<meta name="theme-color" content="#0d0d12">
+<link rel="manifest" href="../manifest.webmanifest">
+<link rel="icon" href="../icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../icon-192.png">
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
@@ -120,6 +124,12 @@
     cursor: pointer;
   }
   .server-btn.active { background: #ff4d5a; color: #fff; border-color: #ff4d5a; }
+  .fav-btn { background:none; border:0; color:#666; font-size:18px; cursor:pointer; padding:4px; flex-shrink:0; }
+  .fav-btn.on { color:#ffb020; }
+  #notice { display:none; background:#2a2113; color:#ffcf7a; padding:8px 20px; font-size:13px; border-bottom:1px solid #4a3a1a; }
+  #srvNotice { color:#ffcf7a; font-size:12px; margin-top:6px; min-height:14px; }
+  .errbox { padding:20px; color:#ff8a94; font-size:14px; line-height:1.6; }
+  .errbox button, #placeholder button { background:#ff4d5a; color:#fff; border:0; padding:8px 16px; border-radius:6px; cursor:pointer; margin-top:10px; font-size:13px; }
   ::-webkit-scrollbar { width: 6px; }
   ::-webkit-scrollbar-thumb { background: #333; border-radius: 3px; }
 </style>
@@ -131,9 +141,12 @@
   <input type="text" id="searchBox" placeholder="Buscar canal ou jogo (ex: futebol)...">
   <div class="tabs">
     <button class="tab-btn active" data-tab="channels">Canais</button>
+    <button class="tab-btn" data-tab="favorites">★ Favoritos</button>
+    <button class="tab-btn" data-tab="recents">Recentes</button>
     <button class="tab-btn" data-tab="sports">Esportes ao vivo</button>
   </div>
 </header>
+<div id="notice"></div>
 
 <div class="container">
   <div class="sidebar" id="listArea">
@@ -147,17 +160,20 @@
     <div id="nowPlaying">
       <div id="npTitle">Nada selecionado</div>
       <div id="npMeta"></div>
-      <div class="server-btns" id="serverBtns"></div>
+      <div id="srvNotice"></div>
+    <div class="server-btns" id="serverBtns"></div>
     </div>
   </div>
 </div>
 
+<script src="../comum.js"></script>
 <script>
-const API = 'https://api.reidoscanais.love';
-
+const esc = Rei.esc;
 let currentTab = 'channels';
 let channelsData = [];
 let sportsData = [];
+let player = null;
+let currentChannel = null;
 
 const listArea = document.getElementById('listArea');
 const searchBox = document.getElementById('searchBox');
@@ -165,101 +181,128 @@ const playerWrapper = document.getElementById('playerWrapper');
 const npTitle = document.getElementById('npTitle');
 const npMeta = document.getElementById('npMeta');
 const serverBtns = document.getElementById('serverBtns');
+const notice = document.getElementById('notice');
+const srvNotice = document.getElementById('srvNotice');
 
-// --- Carregamento inicial ---
-async function loadChannels() {
-  try {
-    const res = await fetch(`${API}/channels`);
-    const json = await res.json();
-    channelsData = json.data || [];
-    if (currentTab === 'channels') renderChannels(channelsData);
-  } catch (e) {
-    listArea.innerHTML = `<div style="padding:20px;color:#ff4d5a;">Erro ao carregar canais: ${e.message}</div>`;
-  }
+function showNotice(msg) { notice.textContent = msg; notice.style.display = msg ? 'block' : 'none'; }
+function showListError(err, retryFn) {
+  listArea.innerHTML = '';
+  const box = document.createElement('div');
+  box.className = 'errbox';
+  box.innerHTML = esc(err && err.message ? err.message : 'Erro ao carregar.') + '<br>';
+  const b = document.createElement('button');
+  b.textContent = 'Tentar novamente';
+  b.addEventListener('click', retryFn);
+  box.appendChild(b);
+  listArea.appendChild(box);
 }
 
-async function loadSports() {
-  try {
-    const res = await fetch(`${API}/sports?status=live`);
-    const json = await res.json();
-    sportsData = json.data || [];
-    if (currentTab === 'sports') renderSports(sportsData);
-  } catch (e) {
-    listArea.innerHTML = `<div style="padding:20px;color:#ff4d5a;">Erro ao carregar eventos: ${e.message}</div>`;
-  }
+/* ---------- Carregamento (cache + atualização em segundo plano) ---------- */
+function loadChannels() {
+  Rei.loadChannels({
+    onData(channels, info) {
+      channelsData = channels;
+      if (currentChannel) currentChannel = channelsData.find(c => Rei.channelKey(c) === Rei.channelKey(currentChannel)) || currentChannel;
+      if (!info.fromCache) showNotice('');
+      if (!searchBox.value.trim()) renderCurrent();
+    },
+    onStale(err, savedAt) {
+      const quando = savedAt ? new Date(savedAt).toLocaleString('pt-BR') : '';
+      showNotice('Não foi possível atualizar a lista (' + err.message + ') Mostrando a lista salva' + (quando ? ' de ' + quando : '') + ', que pode estar desatualizada.');
+    }
+  }).catch(err => showListError(err, loadChannels));
+}
+function loadSports() {
+  Rei.loadSports().then(data => {
+    sportsData = data;
+    if (currentTab === 'sports' && !searchBox.value.trim()) renderCurrent();
+  }).catch(err => { if (currentTab === 'sports') showListError(err, loadSports); });
 }
 
-// --- Renderização ---
+/* ---------- Renderização ---------- */
+function favButton(ch) {
+  const b = document.createElement('button');
+  const on = Rei.isFavorite(ch);
+  b.className = 'fav-btn' + (on ? ' on' : '');
+  b.textContent = on ? '★' : '☆';
+  b.title = on ? 'Remover dos favoritos' : 'Favoritar';
+  b.addEventListener('click', e => {
+    e.stopPropagation();
+    Rei.toggleFavorite(ch);
+    if (currentTab === 'favorites' && !searchBox.value.trim()) renderCurrent();
+    else { const now = Rei.isFavorite(ch); b.className = 'fav-btn' + (now ? ' on' : ''); b.textContent = now ? '★' : '☆'; }
+  });
+  return b;
+}
+function channelEl(ch) {
+  const el = document.createElement('div');
+  el.className = 'item' + (currentChannel === ch ? ' active' : '');
+  const nowShowing = ch.epg && ch.epg.current ? ch.epg.current.title : 'Sem programação';
+  el.innerHTML = `
+    <img src="${esc(ch.logo_url || '')}" onerror="this.style.visibility='hidden'">
+    <div class="info"><div class="name">${esc(ch.name)}</div><div class="sub">${esc(nowShowing)}</div></div>`;
+  el.appendChild(favButton(ch));
+  el.addEventListener('click', () => selectChannel(ch, el));
+  return el;
+}
+function eventEl(ev) {
+  const el = document.createElement('div');
+  el.className = 'item';
+  const liveTag = ev.status === 'live' ? '<span class="live-badge">Live</span>' : '';
+  el.innerHTML = `
+    <img src="${esc(ev.poster || (ev.teams && ev.teams.home && ev.teams.home.logo) || '')}" onerror="this.style.visibility='hidden'">
+    <div class="info"><div class="name">${esc(ev.title)}${liveTag}</div><div class="sub">${esc(ev.competition || '')}</div></div>`;
+  el.addEventListener('click', () => selectEvent(ev, el));
+  return el;
+}
+function heading(text) {
+  const d = document.createElement('div');
+  d.className = 'category'; d.textContent = text;
+  return d;
+}
 function renderChannels(list) {
   listArea.innerHTML = '';
-  if (list.length === 0) {
-    listArea.innerHTML = '<div style="padding:20px;color:#888;">Nenhum canal encontrado.</div>';
-    return;
-  }
+  if (!list.length) { listArea.innerHTML = '<div style="padding:20px;color:#888;">Nenhum canal encontrado.</div>'; return; }
   const groups = {};
-  list.forEach(ch => {
-    const cat = ch.category || 'Outros';
-    (groups[cat] = groups[cat] || []).push(ch);
-  });
-
+  list.forEach(ch => { const cat = ch.category || 'Outros'; (groups[cat] = groups[cat] || []).push(ch); });
   Object.keys(groups).sort().forEach(cat => {
-    const catDiv = document.createElement('div');
-    catDiv.className = 'category';
-    catDiv.textContent = cat;
-    listArea.appendChild(catDiv);
-
-    groups[cat].forEach(ch => {
-      const el = document.createElement('div');
-      el.className = 'item';
-      const nowShowing = ch.epg && ch.epg.current ? ch.epg.current.title : 'Sem programação';
-      el.innerHTML = `
-        <img src="${ch.logo_url || ''}" onerror="this.style.visibility='hidden'">
-        <div class="info">
-          <div class="name">${ch.name}</div>
-          <div class="sub">${nowShowing}</div>
-        </div>`;
-      el.addEventListener('click', () => selectChannel(ch, el));
-      listArea.appendChild(el);
-    });
+    listArea.appendChild(heading(cat));
+    groups[cat].forEach(ch => listArea.appendChild(channelEl(ch)));
   });
 }
-
+function renderChannelList(list, emptyMsg) {
+  listArea.innerHTML = '';
+  if (!list.length) { listArea.innerHTML = '<div style="padding:20px;color:#888;">' + esc(emptyMsg) + '</div>'; return; }
+  list.forEach(ch => listArea.appendChild(channelEl(ch)));
+}
 function renderSports(list) {
   listArea.innerHTML = '';
-  if (list.length === 0) {
-    listArea.innerHTML = '<div style="padding:20px;color:#888;">Nenhum evento ao vivo agora.</div>';
-    return;
-  }
-  list.forEach(ev => {
-    const el = document.createElement('div');
-    el.className = 'item';
-    const liveTag = ev.status === 'live' ? '<span class="live-badge">Live</span>' : '';
-    el.innerHTML = `
-      <img src="${ev.poster || (ev.teams && ev.teams.home && ev.teams.home.logo) || ''}" onerror="this.style.visibility='hidden'">
-      <div class="info">
-        <div class="name">${ev.title}${liveTag}</div>
-        <div class="sub">${ev.competition || ''}</div>
-      </div>`;
-    el.addEventListener('click', () => selectEvent(ev, el));
-    listArea.appendChild(el);
-  });
+  if (!list.length) { listArea.innerHTML = '<div style="padding:20px;color:#888;">Nenhum evento ao vivo agora.</div>'; return; }
+  list.forEach(ev => listArea.appendChild(eventEl(ev)));
+}
+function renderCurrent() {
+  if (currentTab === 'channels') renderChannels(channelsData);
+  else if (currentTab === 'favorites') renderChannelList(Rei.favoriteChannels(channelsData), 'Nenhum favorito ainda. Toque na ☆ de um canal para favoritar.');
+  else if (currentTab === 'recents') renderChannelList(Rei.recentChannels(channelsData), 'Nenhum canal assistido ainda.');
+  else renderSports(sportsData);
 }
 
-// --- Seleção e player ---
+/* ---------- Seleção e player (troca automática de servidor) ---------- */
 function markActive(el) {
   document.querySelectorAll('.item').forEach(i => i.classList.remove('active'));
   if (el) el.classList.add('active');
 }
-
 function selectChannel(ch, el) {
+  currentChannel = ch;
+  Rei.addRecent(ch);
   markActive(el);
   npTitle.textContent = ch.name;
   const current = ch.epg && ch.epg.current;
   npMeta.textContent = current ? `${current.title} — ${current.formatted_time || ''}` : ch.description || '';
   loadEmbeds(ch.embeds || []);
 }
-
 function selectEvent(ev, el) {
+  currentChannel = null;
   markActive(el);
   const home = ev.teams && ev.teams.home ? ev.teams.home.name : '';
   const away = ev.teams && ev.teams.away ? ev.teams.away.name : '';
@@ -267,116 +310,76 @@ function selectEvent(ev, el) {
   npMeta.textContent = `${ev.competition || ''} — ${ev.start_time || ''}`;
   loadEmbeds(ev.embeds || []);
 }
-
 function loadEmbeds(embeds) {
   serverBtns.innerHTML = '';
-  playerWrapper.innerHTML = '';
-
-  if (!embeds || embeds.length === 0) {
+  srvNotice.textContent = '';
+  if (player) player.stop();
+  if (!embeds || !embeds.length) {
     playerWrapper.innerHTML = '<div id="placeholder">Nenhum servidor disponível para este item.</div>';
     return;
   }
-
   embeds.forEach((embed, idx) => {
     const btn = document.createElement('button');
-    btn.className = 'server-btn' + (idx === 0 ? ' active' : '');
+    btn.className = 'server-btn';
     btn.textContent = `${embed.provider || 'Servidor'} (${embed.quality || 'SD'})`;
-    btn.addEventListener('click', () => {
-      document.querySelectorAll('.server-btn').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      playEmbed(embed.embed_url);
-    });
+    btn.addEventListener('click', () => { srvNotice.textContent = ''; player.play(idx); });
     serverBtns.appendChild(btn);
   });
-
-  // Toca automaticamente o primeiro servidor disponível
-  playEmbed(embeds[0].embed_url);
+  player = Rei.createPlayer({
+    container: playerWrapper,
+    embeds,
+    onServerChange(idx) {
+      serverBtns.querySelectorAll('.server-btn').forEach((b, i) => b.classList.toggle('active', i === idx));
+    },
+    onNotice(msg) { srvNotice.textContent = msg; },
+    onAllFail(retry) {
+      playerWrapper.innerHTML = '<div id="placeholder">Nenhum servidor respondeu.<br></div>';
+      const b = document.createElement('button');
+      b.textContent = 'Tentar novamente';
+      b.addEventListener('click', () => { srvNotice.textContent = ''; retry(); });
+      playerWrapper.querySelector('#placeholder').appendChild(b);
+    }
+  });
+  player.play(0);
 }
 
-function playEmbed(url) {
-  playerWrapper.innerHTML = `
-    <iframe
-      src="${url}"
-      width="100%"
-      height="100%"
-      frameborder="0"
-      allowfullscreen
-      allow="autoplay; encrypted-media; picture-in-picture">
-    </iframe>`;
-}
-
-// --- Abas ---
+/* ---------- Abas ---------- */
 document.querySelectorAll('.tab-btn').forEach(btn => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
     currentTab = btn.dataset.tab;
     searchBox.value = '';
-    if (currentTab === 'channels') renderChannels(channelsData);
-    else renderSports(sportsData);
+    renderCurrent();
   });
 });
 
-// --- Busca (usa /search da API) ---
-let searchTimeout;
+/* ---------- Busca sem acento, enquanto digita (canais e ao vivo) ---------- */
+let searchTimeout, searchSeq = 0;
 searchBox.addEventListener('input', () => {
   clearTimeout(searchTimeout);
   const term = searchBox.value.trim();
-
-  if (term === '') {
-    if (currentTab === 'channels') renderChannels(channelsData);
-    else renderSports(sportsData);
-    return;
-  }
-
+  if (!term) { renderCurrent(); return; }
   searchTimeout = setTimeout(async () => {
-    try {
-      const res = await fetch(`${API}/search?q=${encodeURIComponent(term)}`);
-      const json = await res.json();
-      const data = json.data || {};
-      const combined = [
-        ...(data.channels || []).map(c => ({ ...c, __type: 'channel' })),
-        ...(data.events || []).map(e => ({ ...e, __type: 'event' }))
-      ];
-      renderSearchResults(combined);
-    } catch (e) {
-      listArea.innerHTML = `<div style="padding:20px;color:#ff4d5a;">Erro na busca: ${e.message}</div>`;
+    const seq = ++searchSeq;
+    const { channels, events } = await Rei.searchAll(term, channelsData, sportsData);
+    if (seq !== searchSeq || searchBox.value.trim() !== term) return;
+    listArea.innerHTML = '';
+    if (!channels.length && !events.length) {
+      listArea.innerHTML = '<div style="padding:20px;color:#888;">Nenhum resultado encontrado.</div>';
+      return;
     }
-  }, 350);
+    listArea.appendChild(heading(`Resultados (${channels.length + events.length})`));
+    channels.forEach(ch => listArea.appendChild(channelEl(ch)));
+    events.forEach(ev => listArea.appendChild(eventEl(ev)));
+  }, 250);
 });
 
-function renderSearchResults(list) {
-  listArea.innerHTML = '';
-  if (list.length === 0) {
-    listArea.innerHTML = '<div style="padding:20px;color:#888;">Nenhum resultado encontrado.</div>';
-    return;
-  }
-  const catDiv = document.createElement('div');
-  catDiv.className = 'category';
-  catDiv.textContent = `Resultados (${list.length})`;
-  listArea.appendChild(catDiv);
-
-  list.forEach(item => {
-    const el = document.createElement('div');
-    el.className = 'item';
-    if (item.__type === 'channel') {
-      el.innerHTML = `
-        <img src="${item.logo_url || ''}" onerror="this.style.visibility='hidden'">
-        <div class="info"><div class="name">${item.name}</div><div class="sub">Canal</div></div>`;
-      el.addEventListener('click', () => selectChannel(item, el));
-    } else {
-      el.innerHTML = `
-        <img src="${item.poster || ''}" onerror="this.style.visibility='hidden'">
-        <div class="info"><div class="name">${item.title}</div><div class="sub">${item.competition || 'Evento'}</div></div>`;
-      el.addEventListener('click', () => selectEvent(item, el));
-    }
-    listArea.appendChild(el);
-  });
-}
-
-// --- Inicialização ---
+/* ---------- Inicialização ---------- */
+Rei.registerPWA('../');
 loadChannels();
 loadSports();
+setInterval(loadSports, 5 * 60 * 1000);
 </script>
 </body>
 </html>
