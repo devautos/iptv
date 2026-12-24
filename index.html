@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0d0d12">
 <title>Rei dos Canais</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
@@ -46,7 +49,9 @@
     <div><div class="t">Celular</div><div class="d">Player no topo e lista embaixo</div></div>
   </a>
 </main>
+<script src="comum.js"></script>
 <script>
+  Rei.registerPWA('');
   // Destaca a versão mais provável para este aparelho (não redireciona sozinho).
   const ua = navigator.userAgent;
   const isTV = /SMART-TV|SmartTV|Tizen|Web0S|WebOS|NetCast|AFTB|AFTM|AFTT|Android TV|GoogleTV|BRAVIA|HbbTV/i.test(ua);
